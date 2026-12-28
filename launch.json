@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH23",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "TimeLockMerkleDropH23 (symbol TLMD23, totalSupply 0): Hour 23 of 24 in the Secret Santa (#simsanta) hourly Time-Lock Merkle Drop for cee.wtf, 'Injective Leaf Binding: Same Proof Cannot Forge Two Leaves'. Single standalone contract with zero constructor arguments; the constructor never reads block.timestamp. Baked-in constants: DROP_HOUR = 23, UNLOCK_AT = 1798732800 (2026-12-31T16:00:00Z), EXPIRES_AT = 1798819200 (2027-01-01T16:00:00Z, 86400-second window), MERKLE_ROOT = 0x95a9da20f8f40f9111b36cfeb8a1b551ddd12b9e43faa813f9176dea8491bed5. Owner is the launch owner constant 0x293a101c65a367263141e0f354f1c6fcd190cef3 (not the factory); the owner's only power is sweepAfterExpiry(address payable) of any optional native ETH balance once block.timestamp >= EXPIRES_AT, guarded by ReentrancyGuard. claim(index, leaf, proof) reverts NotYetUnlocked before UNLOCK_AT, DropExpired at or after EXPIRES_AT, AlreadyClaimed for a used index, InvalidProof when OpenZeppelin MerkleProof.verify fails, and LeafAlreadyClaimed if a leaf was already claimed under another index; it marks a packed bitmap, stores claimant and uint64 timestamp, and emits DropClaimed. Non-token, non-pausable, non-upgradeable, no fees, no minting; deployment sends zero ETH."
+}
