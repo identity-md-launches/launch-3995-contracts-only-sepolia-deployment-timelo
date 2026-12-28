@@ -54,6 +54,11 @@ contract TimeLockMerkleDropH23Test is Test {
     bytes32[4] leaves;
     address alice = address(0xA11CE);
     address bob = address(0xB0B);
+    address outsider = address(0xBAD);
+
+    function _acct(uint256 i) internal pure returns (address) {
+        return address(uint160(0x1000 + i));
+    }
 
     function _hashPair(bytes32 a, bytes32 b) internal pure returns (bytes32) {
         return a < b ? keccak256(abi.encode(a, b)) : keccak256(abi.encode(b, a));
@@ -108,8 +113,67 @@ contract TimeLockMerkleDropH23Test is Test {
         bytes32[] memory p = new bytes32[](0);
         vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
         d.claim(0, bytes32(uint256(1)), p);
-        // The root itself with an empty proof verifies (standard OZ behaviour), documented in README.
+        // The root itself with an empty proof verifies as a bare Merkle check (OZ behaviour) ...
         assertTrue(d.verifyLeaf(d.MERKLE_ROOT(), p));
+        // ... but claim() refuses it, because it is not the caller's leaf for the index.
+        bytes32 root = d.MERKLE_ROOT();
+        vm.prank(outsider);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        d.claim(7, root, p);
+        assertFalse(d.isClaimed(7));
+    }
+
+    function test_RootAndInternalNodesRejected() public {
+        vm.warp(UNLOCK_AT);
+        bytes32 n01 = _hashPair(leaves[0], leaves[1]);
+        bytes32 n23 = _hashPair(leaves[2], leaves[3]);
+        bytes32[] memory p = new bytes32[](1);
+        p[0] = n23;
+        assertTrue(drop.verifyLeaf(n01, p));
+        vm.startPrank(outsider);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        drop.claim(0, n01, p);
+        p[0] = n01;
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        drop.claim(1, n23, p);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        drop.claim(2, _root(), new bytes32[](0));
+        vm.stopPrank();
+        for (uint256 i; i < 3; ++i) {
+            assertFalse(drop.isClaimed(i));
+            vm.prank(_acct(i));
+            drop.claim(i, leaves[i], _proof(i));
+        }
+    }
+
+    function test_CopiedLeafRefusedAndHolderStillClaims() public {
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory p = _proof(0);
+        vm.startPrank(outsider);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        drop.claim(7, leaves[0], p);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        drop.claim(0, leaves[0], p);
+        vm.stopPrank();
+        vm.prank(_acct(0));
+        drop.claim(0, leaves[0], p);
+        (address c,,) = drop.claimRecord(0);
+        assertEq(c, _acct(0));
+        // A mined claim discloses the sibling's credential; it is still useless to anyone else.
+        vm.prank(outsider);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        drop.claim(1, leaves[1], _proof(1));
+        vm.prank(_acct(1));
+        drop.claim(1, leaves[1], _proof(1));
+    }
+
+    function testFuzz_WrongClaimantOrIndexRejected(address who, uint256 index) public {
+        vm.assume(who != _acct(0) || index != 0);
+        vm.warp(UNLOCK_AT);
+        vm.prank(who);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        drop.claim(index, leaves[0], _proof(0));
+        assertFalse(drop.isClaimed(index));
     }
 
     // ---------------------------------------------------------------- window boundaries
@@ -127,12 +191,12 @@ contract TimeLockMerkleDropH23Test is Test {
         assertTrue(drop.isWindowOpen());
         bytes32[] memory p = _proof(0);
         vm.expectEmit(true, true, true, true, address(drop));
-        emit DropClaimed(23, 0, alice, leaves[0], uint64(UNLOCK_AT));
-        vm.prank(alice);
+        emit DropClaimed(23, 0, _acct(0), leaves[0], uint64(UNLOCK_AT));
+        vm.prank(_acct(0));
         drop.claim(0, leaves[0], p);
         assertTrue(drop.isClaimed(0));
         (address c, bytes32 l, uint64 at) = drop.claimRecord(0);
-        assertEq(c, alice);
+        assertEq(c, _acct(0));
         assertEq(l, leaves[0]);
         assertEq(at, uint64(UNLOCK_AT));
         assertFalse(drop.isClaimed(1));
@@ -142,10 +206,10 @@ contract TimeLockMerkleDropH23Test is Test {
         vm.warp(EXPIRES_AT - 1);
         assertTrue(drop.isWindowOpen());
         bytes32[] memory p = _proof(3);
-        vm.prank(bob);
+        vm.prank(_acct(3));
         drop.claim(3, leaves[3], p);
         (address c,, uint64 at) = drop.claimRecord(3);
-        assertEq(c, bob);
+        assertEq(c, _acct(3));
         assertEq(at, uint64(EXPIRES_AT - 1));
     }
 
@@ -166,6 +230,7 @@ contract TimeLockMerkleDropH23Test is Test {
         } else if (ts >= EXPIRES_AT) {
             vm.expectRevert(TimeLockMerkleDropBase.DropExpired.selector);
         }
+        vm.prank(_acct(2));
         drop.claim(2, leaves[2], p);
         assertEq(drop.isClaimed(2), ts >= UNLOCK_AT && ts < EXPIRES_AT);
         assertEq(drop.isWindowOpen(), ts >= UNLOCK_AT && ts < EXPIRES_AT);
@@ -176,23 +241,28 @@ contract TimeLockMerkleDropH23Test is Test {
     function test_DuplicateClaimReverts() public {
         vm.warp(UNLOCK_AT + 100);
         bytes32[] memory p = _proof(1);
-        vm.prank(alice);
+        vm.prank(_acct(1));
+        drop.claim(1, leaves[1], p);
+        vm.prank(_acct(1));
+        vm.expectRevert(TimeLockMerkleDropBase.AlreadyClaimed.selector);
         drop.claim(1, leaves[1], p);
         vm.prank(bob);
         vm.expectRevert(TimeLockMerkleDropBase.AlreadyClaimed.selector);
         drop.claim(1, leaves[1], p);
         (address c,,) = drop.claimRecord(1);
-        assertEq(c, alice);
+        assertEq(c, _acct(1));
     }
 
     function test_SameLeafCannotBeClaimedUnderAnotherIndex() public {
         vm.warp(UNLOCK_AT);
         bytes32[] memory p = _proof(0);
+        vm.startPrank(_acct(0));
         drop.claim(0, leaves[0], p);
-        vm.expectRevert(TimeLockMerkleDropBase.LeafAlreadyClaimed.selector);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
         drop.claim(7, leaves[0], p);
+        vm.stopPrank();
         assertFalse(drop.isClaimed(7));
-        assertTrue(drop.leafUsed(leaves[0]));
+        assertEq(drop.leafFor(0, _acct(0)), leaves[0]);
     }
 
     function test_SameProofCannotForgeAnotherLeaf() public {
@@ -200,6 +270,7 @@ contract TimeLockMerkleDropH23Test is Test {
         bytes32[] memory p = _proof(0);
         assertTrue(drop.verifyLeaf(leaves[0], p));
         assertFalse(drop.verifyLeaf(leaves[2], p));
+        vm.prank(_acct(2));
         vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
         drop.claim(2, leaves[2], p);
     }
@@ -207,6 +278,7 @@ contract TimeLockMerkleDropH23Test is Test {
     function test_AllLeavesClaimable() public {
         vm.warp(UNLOCK_AT + 1);
         for (uint256 i; i < 4; ++i) {
+            vm.prank(_acct(i));
             drop.claim(i, leaves[i], _proof(i));
             assertTrue(drop.isClaimed(i));
         }
@@ -219,19 +291,25 @@ contract TimeLockMerkleDropH23Test is Test {
         vm.warp(UNLOCK_AT);
         bytes32[] memory p = _proof(0);
         assertFalse(drop.verifyLeaf(leaf, p));
+        vm.prank(_acct(0));
         vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
         drop.claim(index, leaf, p);
         assertFalse(drop.isClaimed(index));
     }
 
-    function testFuzz_BitmapIsolation(uint256 index, uint256 other) public {
+    function testFuzz_BitmapIsolation(uint256 index, uint256 other, address who) public {
         vm.assume(index != other);
+        // A single-leaf tree for (index, who): root == leaf, empty proof.
+        bytes32 leaf = drop.leafFor(index, who);
+        DropHarness d = new DropHarness(leaf, OWNER);
         vm.warp(UNLOCK_AT);
-        drop.claim(index, leaves[0], _proof(0));
-        assertTrue(drop.isClaimed(index));
-        assertFalse(drop.isClaimed(other));
+        vm.prank(who);
+        d.claim(index, leaf, new bytes32[](0));
+        assertTrue(d.isClaimed(index));
+        assertFalse(d.isClaimed(other));
+        vm.prank(who);
         vm.expectRevert(TimeLockMerkleDropBase.AlreadyClaimed.selector);
-        drop.claim(index, leaves[1], _proof(1));
+        d.claim(index, leaf, new bytes32[](0));
     }
 
     // ---------------------------------------------------------------- sweep
@@ -270,6 +348,37 @@ contract TimeLockMerkleDropH23Test is Test {
         vm.prank(OWNER);
         vm.expectRevert(TimeLockMerkleDropBase.ZeroRecipient.selector);
         drop.sweepAfterExpiry(payable(address(0)));
+    }
+
+    function test_SweepToSelfReverts() public {
+        vm.deal(address(drop), 1 ether);
+        vm.warp(EXPIRES_AT);
+        vm.prank(OWNER);
+        vm.expectRevert(TimeLockMerkleDropBase.SelfRecipient.selector);
+        drop.sweepAfterExpiry(payable(address(drop)));
+    }
+
+    function test_RenounceOwnershipDisabled() public {
+        vm.prank(OWNER);
+        vm.expectRevert(TimeLockMerkleDropBase.RenounceDisabled.selector);
+        drop.renounceOwnership();
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
+        drop.renounceOwnership();
+        assertEq(drop.owner(), OWNER);
+    }
+
+    function test_SweepRightFollowsOwnership() public {
+        vm.deal(address(drop), 1 ether);
+        vm.prank(OWNER);
+        drop.transferOwnership(alice);
+        vm.warp(EXPIRES_AT);
+        vm.prank(OWNER);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, OWNER));
+        drop.sweepAfterExpiry(payable(OWNER));
+        vm.prank(alice);
+        drop.sweepAfterExpiry(payable(alice));
+        assertEq(alice.balance, 1 ether);
     }
 
     function test_SweepFailingRecipientReverts() public {

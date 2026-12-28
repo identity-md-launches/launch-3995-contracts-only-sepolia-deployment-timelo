@@ -34,30 +34,40 @@ built bytecode.
   1. `NotYetUnlocked` if `block.timestamp < UNLOCK_AT`
   2. `DropExpired` if `block.timestamp >= EXPIRES_AT`
   3. `AlreadyClaimed` if the index's bit is set in the packed bitmap (`index / 256` word, `index % 256` bit)
-  4. `InvalidProof` if `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` fails
-  5. `LeafAlreadyClaimed` if the leaf has already been claimed under another index
+  4. `InvalidProof` if `leaf != leafFor(index, msg.sender)`, i.e. the supplied value is not the
+     caller's own leaf for that index (this refuses the root, any internal node and anyone else's leaf)
+  5. `InvalidProof` if `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` fails
 
-  If all checks pass, it sets the bit, marks the leaf as used, stores
+  If all checks pass, it sets the bit, stores
   `(msg.sender, leaf, uint64(block.timestamp))` and emits
   `DropClaimed(23, index, claimant, leaf, claimedAt)`.
-- `verifyLeaf(leaf, proof)`, `isClaimed(index)` and `claimRecord(index)` are views.
+- `verifyLeaf(leaf, proof)`, `isClaimed(index)`, `claimRecord(index)` and
+  `leafFor(index, account) = keccak256(bytes.concat(keccak256(abi.encode(index, account))))` are views.
+  `verifyLeaf` is the bare Merkle check the brief specifies, so it returns true for the root with an
+  empty proof or for an internal node; only `claim` applies the leaf binding.
 - `sweepAfterExpiry(address payable to)` can only be called by the owner, is `nonReentrant` and
   only works when `block.timestamp >= EXPIRES_AT`. It sends the whole native ETH balance to `to`.
-  It reverts on a zero recipient or a failed transfer.
+  It reverts on a zero recipient, on the vault itself as recipient (`SelfRecipient`) or on a failed transfer.
+- `renounceOwnership()` is disabled (`RenounceDisabled`): the owner exists only for the sweep, and
+  renouncing would strand any ETH. `transferOwnership` (one step) still moves the sweep right.
 - `receive()` accepts optional native ETH (it emits `Received`). That ETH can only leave through the sweep.
 
 ## Assumptions
 
-- **Injective leaf binding (the hour's theme).** The brief has the claimant supply the leaf and does
-  not tie it to the index. So `leafUsed` stops one valid leaf from being claimed under many indices:
-  one proof and leaf pair yields at most one claim record. Because `MerkleProof.verify` is a pure
-  root check, a proof for one leaf never verifies another leaf (this is tested).
-- **Leaf encoding is off-chain.** The contract does not check what a leaf encodes, including whether
-  it binds the index or the claimant. Publishers of the tree should use double-hashed leaves, for
-  example `keccak256(bytes.concat(keccak256(abi.encode(index, account))))` as the tests do. That way
-  an internal 64-byte node, or the root itself with an empty proof (which OZ accepts), is not a
-  meaningful leaf. Whoever holds a proof first records the claim; `claimant` is `msg.sender`. Claims
-  carry no value, so front-running only changes who is recorded.
+- **Injective leaf binding (the hour's theme).** `claim` recomputes the leaf on chain from
+  `(index, msg.sender)` and requires the supplied `leaf` to equal it. Each leaf therefore belongs to
+  exactly one (index, claimant) pair. A copied `(leaf, proof)` is useless to anyone but its holder,
+  and it cannot be parked under another index. The root (empty proof) and internal tree nodes are
+  refused, so a tree of N leaves yields at most N records, and only the entitled accounts can create them.
+- **Required tree encoding: please confirm before launch.** The fixed root
+  `0x95a9…bed5` must have been built with the OpenZeppelin StandardMerkleTree encoding for
+  `["uint256","address"]` values `(index, account)`. That means leaf =
+  `keccak256(bytes.concat(keccak256(abi.encode(index, account))))`, with sorted-pair `keccak256` for
+  internal nodes (`@openzeppelin/merkle-tree` with `StandardMerkleTree.of(values, ["uint256","address"])`).
+  The brief does not say how the root was built. If the published tree used a different leaf
+  encoding, no claim can succeed against this root, and the leaf derivation in `leafFor` must change
+  before deployment. The requester or tree publisher must confirm this.
+- The claimant must send the claim from the account in its leaf. A relayer cannot claim for someone else.
 - Validator timestamp drift of a few seconds can move a claim across a boundary. This is inherent to a time window.
 
 ## Operational responsibilities
@@ -65,9 +75,9 @@ built bytecode.
 - The requester or tree publisher must publish the leaves and proofs that match `MERKLE_ROOT`. No
   tree is included here, so the tests use their own tree through `DropHarness`. It is the same
   abstract base with a test root.
-- The owner (`0x293a…CEf3`) may sweep ETH after expiry. The owner can also use the standard
-  `Ownable` `transferOwnership` / `renounceOwnership`. Renouncing locks any ETH in the contract
-  forever. The owner has no other power: they cannot pause, change the root or change the window.
+- The owner (`0x293a…CEf3`) may sweep ETH after expiry. They can hand that right over with
+  `transferOwnership` (one step, so double-check the address). `renounceOwnership` is disabled. The
+  owner has no other power: they cannot pause, change the root or change the window.
 
 ## After launch
 
@@ -87,10 +97,11 @@ The tests in `test/TimeLockMerkleDropH23.t.sol` use `vm.warp` and fuzzing to cov
 - valid claims at `UNLOCK_AT` and `EXPIRES_AT - 1`
 - a revert at `EXPIRES_AT`
 - duplicate index and duplicate leaf reverts
+- the root, internal nodes, copied leaves and wrong claimant or index all being refused
 - forged and invalid proofs
 - bitmap isolation
 - the deployed constants
 - a constructor that works at any timestamp
-- sweep gating (time, owner, zero recipient, failing recipient, reentrancy)
+- sweep gating (time, owner, zero/self recipient, failing recipient, reentrancy, ownership transfer, renounce disabled)
 
 Tests are not an audit. An independent adversarial review is still needed before release.
