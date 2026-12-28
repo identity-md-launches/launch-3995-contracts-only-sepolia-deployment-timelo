@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {Vm} from "forge-std/Vm.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {TimeLockMerkleDropBase, TimeLockMerkleDropH23} from "../src/TimeLockMerkleDropH23.sol";
+import {DropFixture} from "./DropFixture.sol";
+
+/// @dev Does real work on receipt: a transfer cut short of gas has to fail, never look finished.
+contract HungryRecipient {
+    uint256[12] public slots;
+    uint256 public received;
+
+    receive() external payable {
+        for (uint256 i; i < 12; ++i) {
+            slots[i] = i + 1;
+        }
+        received += msg.value;
+    }
+}
+
+/// @dev Owner and recipient at once; re-enters the sweep and keeps the revert data it was given.
+contract OwnerReenterer {
+    TimeLockMerkleDropH23 internal immutable DROP;
+    uint256 public attempts;
+    bool public reentered;
+    bytes public reason;
+
+    constructor(TimeLockMerkleDropH23 drop) {
+        DROP = drop;
+    }
+
+    function sweep() external {
+        DROP.sweepAfterExpiry(payable(address(this)));
+    }
+
+    receive() external payable {
+        if (attempts++ == 0) {
+            (reentered, reason) = address(DROP).call(abi.encodeCall(DROP.sweepAfterExpiry, (payable(this))));
+        }
+    }
+}
+
+/// @dev Sends part of what it is paid straight back while the sweep is still running.
+contract BouncingRecipient {
+    receive() external payable {
+        if (msg.value > 1) {
+            (bool ok,) = msg.sender.call{value: 1}("");
+            require(ok, "bounce refused");
+        }
+    }
+}
+
+contract TimeLockMerkleDropH23AdversarialTest is DropFixture {
+    event DropClaimed(
+        uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt
+    );
+    event Received(address indexed from, uint256 amount);
+    event Swept(address indexed to, uint256 amount);
+
+    TimeLockMerkleDropH23 internal drop;
+    bytes32[] internal leaves;
+    address internal alice = makeAddr("alice");
+    address internal bob = makeAddr("bob");
+
+    function setUp() public {
+        leaves = _makeLeaves(5, 23);
+        drop = _deployWithRoot(_rootOf(leaves));
+        vm.warp(UNLOCK_AT);
+    }
+
+    function _claim(address who, uint256 index, uint256 leafAt) internal {
+        bytes32[] memory proof = _proofOf(leaves, leafAt);
+        vm.prank(who);
+        drop.claim(index, leaves[leafAt], proof);
+    }
+
+    function _expectClaimRevert(bytes4 selector, uint256 index, bytes32 leaf, bytes32[] memory proof) internal {
+        (address c0, bytes32 l0, uint64 t0) = drop.claimRecord(index);
+        bool claimed0 = drop.isClaimed(index);
+        vm.expectRevert(selector);
+        vm.prank(bob);
+        drop.claim(index, leaf, proof);
+        (address c1, bytes32 l1, uint64 t1) = drop.claimRecord(index);
+        assertEq(drop.isClaimed(index), claimed0, "a refused claim changed the bitmap");
+        assertEq(abi.encode(c1, l1, t1), abi.encode(c0, l0, t0), "a refused claim changed the record");
+    }
+
+    // ------------------------------------------------------------------ deployment
+
+    /// @dev The factory deploys, so the deployer must gain nothing, at any block time.
+    /// forge-config: default.fuzz.runs = 256
+    function testFuzz_DeployerAndTimeDoNotMatter(address deployer, uint256 ts) public {
+        vm.assume(deployer != address(vm));
+        vm.warp(ts);
+        vm.prank(deployer, deployer);
+        TimeLockMerkleDropH23 d = new TimeLockMerkleDropH23();
+        assertEq(d.owner(), OWNER);
+        assertEq(d.MERKLE_ROOT(), ROOT);
+        assertEq(d.isWindowOpen(), ts >= 1798732800 && ts < 1798819200);
+    }
+
+    function test_ConstructorRefusesEther() public {
+        bytes memory code = type(TimeLockMerkleDropH23).creationCode;
+        vm.deal(address(this), 1);
+        address made;
+        assembly ("memory-safe") {
+            made := create(1, add(code, 32), mload(code))
+        }
+        assertEq(made, address(0));
+    }
+
+    /// @dev The shipped contract with its own root through every phase of its life.
+    function test_LaunchRootThroughTheWholeLife() public {
+        TimeLockMerkleDropH23 d = new TimeLockMerkleDropH23();
+        bytes32[] memory proof = _proofOf(leaves, 0);
+        assertFalse(d.verifyLeaf(leaves[0], proof));
+
+        vm.warp(UNLOCK_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropBase.NotYetUnlocked.selector);
+        d.claim(0, leaves[0], proof);
+        vm.warp(UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        d.claim(0, leaves[0], proof);
+        vm.warp(EXPIRES_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        d.claim(0, leaves[0], proof);
+        vm.deal(address(d), 3 ether);
+        vm.prank(OWNER);
+        vm.expectRevert(TimeLockMerkleDropBase.NotExpired.selector);
+        d.sweepAfterExpiry(payable(bob));
+        vm.warp(EXPIRES_AT);
+        vm.expectRevert(TimeLockMerkleDropBase.DropExpired.selector);
+        d.claim(0, leaves[0], proof);
+        vm.prank(OWNER);
+        d.sweepAfterExpiry(payable(bob));
+        assertEq(bob.balance, 3 ether);
+        assertFalse(d.isClaimed(0));
+    }
+
+    function test_NoTokenPauseOrUpgradeEntryPoints() public {
+        bytes[11] memory calls = [
+            abi.encodeWithSignature("pause()"),
+            abi.encodeWithSignature("unpause()"),
+            abi.encodeWithSignature("mint(address,uint256)", OWNER, 1),
+            abi.encodeWithSignature("transfer(address,uint256)", OWNER, 0),
+            abi.encodeWithSignature("upgradeTo(address)", OWNER),
+            abi.encodeWithSignature("upgradeToAndCall(address,bytes)", OWNER, ""),
+            abi.encodeWithSignature("initialize()"),
+            abi.encodeWithSignature("setMerkleRoot(bytes32)", bytes32(0)),
+            abi.encodeWithSignature("withdraw()"),
+            abi.encodeWithSignature("sweep(address)", OWNER),
+            hex"01"
+        ];
+        vm.deal(address(drop), 1 ether);
+        for (uint256 i; i < calls.length; ++i) {
+            vm.prank(OWNER);
+            (bool ok,) = address(drop).call(calls[i]);
+            assertFalse(ok, "an entry point the brief excludes answers");
+        }
+        // EIP-1967 implementation slot: nothing is delegated to.
+        assertEq(vm.load(address(drop), 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc), 0);
+    }
+
+    // ------------------------------------------------------------------ claim: boundaries and event
+
+    function test_ClaimEmitsExactlyTheSpecifiedLog() public {
+        bytes32[] memory proof = _proofOf(leaves, 1);
+        vm.recordLogs();
+        vm.prank(alice);
+        drop.claim(300, leaves[1], proof);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertEq(logs[0].emitter, address(drop));
+        assertEq(logs[0].topics.length, 4);
+        assertEq(logs[0].topics[0], keccak256("DropClaimed(uint8,uint256,address,bytes32,uint64)"));
+        assertEq(uint256(logs[0].topics[1]), 23);
+        assertEq(uint256(logs[0].topics[2]), 300);
+        assertEq(logs[0].topics[3], bytes32(uint256(uint160(alice))));
+        assertEq(logs[0].data, abi.encode(leaves[1], uint256(UNLOCK_AT)));
+    }
+
+    /// @dev One proof, four instants: the two inside the window work, the two outside do not.
+    function test_SameClaimAcrossBothBoundaries() public {
+        bytes32[] memory proof = _proofOf(leaves, 0);
+        uint256 start = vm.snapshotState();
+        vm.warp(UNLOCK_AT - 1);
+        assertFalse(drop.isWindowOpen());
+        _expectClaimRevert(TimeLockMerkleDropBase.NotYetUnlocked.selector, 0, leaves[0], proof);
+        vm.warp(UNLOCK_AT);
+        assertTrue(drop.isWindowOpen());
+        _claim(alice, 0, 0);
+        assertTrue(drop.isClaimed(0));
+        vm.revertToState(start);
+        vm.warp(EXPIRES_AT - 1);
+        assertTrue(drop.isWindowOpen());
+        _claim(alice, 0, 0);
+        (,, uint64 at) = drop.claimRecord(0);
+        assertEq(at, EXPIRES_AT - 1);
+        vm.revertToState(start);
+        vm.warp(EXPIRES_AT);
+        assertFalse(drop.isWindowOpen());
+        _expectClaimRevert(TimeLockMerkleDropBase.DropExpired.selector, 0, leaves[0], proof);
+        vm.warp(type(uint256).max);
+        _expectClaimRevert(TimeLockMerkleDropBase.DropExpired.selector, 0, leaves[0], proof);
+        vm.warp(0);
+        _expectClaimRevert(TimeLockMerkleDropBase.NotYetUnlocked.selector, 0, leaves[0], proof);
+    }
+
+    /// forge-config: default.fuzz.runs = 1000
+    function testFuzz_ClaimInsideWindowRecordsCallerAndTime(address who, uint256 index, uint256 leafAt, uint256 ts)
+        public
+    {
+        vm.assume(who != address(vm));
+        ts = bound(ts, UNLOCK_AT, EXPIRES_AT - 1);
+        leafAt = bound(leafAt, 0, leaves.length - 1);
+        vm.warp(ts);
+        _claim(who, index, leafAt);
+        vm.warp(EXPIRES_AT + 365 days); // records outlive the window
+        assertTrue(drop.isClaimed(index));
+        (address c, bytes32 l, uint64 at) = drop.claimRecord(index);
+        assertEq(c, who);
+        assertEq(l, leaves[leafAt]);
+        assertEq(at, ts);
+    }
+
+    // ------------------------------------------------------------------ claim: which refusal wins
+
+    function test_TimeIsCheckedBeforeEverythingElse() public {
+        _claim(alice, 0, 0);
+        bytes32[] memory none = new bytes32[](0);
+        vm.warp(UNLOCK_AT - 1);
+        _expectClaimRevert(TimeLockMerkleDropBase.NotYetUnlocked.selector, 0, bytes32(0), none);
+        vm.warp(EXPIRES_AT);
+        _expectClaimRevert(TimeLockMerkleDropBase.DropExpired.selector, 0, bytes32(0), none);
+        _expectClaimRevert(TimeLockMerkleDropBase.DropExpired.selector, 0, leaves[0], _proofOf(leaves, 0));
+    }
+
+    function test_ClaimedIndexIsCheckedBeforeTheProof() public {
+        _claim(alice, 0, 0);
+        bytes32[] memory none = new bytes32[](0);
+        _expectClaimRevert(TimeLockMerkleDropBase.AlreadyClaimed.selector, 0, bytes32(0), none);
+        // A fresh, valid leaf does not reopen the index, and the refusal does not use the leaf up.
+        _expectClaimRevert(TimeLockMerkleDropBase.AlreadyClaimed.selector, 0, leaves[1], _proofOf(leaves, 1));
+        assertFalse(drop.leafUsed(leaves[1]));
+        _claim(bob, 1, 1);
+    }
+
+    function test_DuplicateRefusedForSameAndOtherCallerUntilTheLastSecond() public {
+        _claim(alice, 0, 0);
+        bytes32[] memory proof = _proofOf(leaves, 0);
+        vm.prank(alice);
+        vm.expectRevert(TimeLockMerkleDropBase.AlreadyClaimed.selector);
+        drop.claim(0, leaves[0], proof);
+        vm.warp(EXPIRES_AT - 1);
+        _expectClaimRevert(TimeLockMerkleDropBase.AlreadyClaimed.selector, 0, leaves[0], proof);
+    }
+
+    function test_ProofIsCheckedBeforeLeafReuse() public {
+        _claim(alice, 0, 0);
+        bytes32[] memory proof = _proofOf(leaves, 1);
+        _expectClaimRevert(TimeLockMerkleDropBase.InvalidProof.selector, 1, leaves[0], proof);
+    }
+
+    function test_ClaimRefusesEther() public {
+        vm.deal(alice, 1 ether);
+        vm.prank(alice);
+        (bool ok,) = address(drop).call{value: 1}(abi.encodeCall(drop.claim, (0, leaves[0], _proofOf(leaves, 0))));
+        assertFalse(ok);
+        assertFalse(drop.isClaimed(0));
+    }
+
+    // ------------------------------------------------------------------ claim: proofs
+
+    function test_EmptyAndZeroInputsAreInvalidProofs() public {
+        bytes32[] memory none = new bytes32[](0);
+        _expectClaimRevert(TimeLockMerkleDropBase.InvalidProof.selector, 0, bytes32(0), none);
+        _expectClaimRevert(TimeLockMerkleDropBase.InvalidProof.selector, 0, leaves[0], none);
+        _expectClaimRevert(TimeLockMerkleDropBase.InvalidProof.selector, 0, bytes32(0), new bytes32[](3));
+        _expectClaimRevert(TimeLockMerkleDropBase.InvalidProof.selector, 0, leaves[0], new bytes32[](600));
+    }
+
+    /// @dev "Same proof cannot forge two leaves": in any tree, a leaf's proof proves that leaf only.
+    /// forge-config: default.fuzz.runs = 300
+    function testFuzz_AProofProvesOnlyItsOwnLeaf(uint256 salt, uint256 n, uint256 at, bytes32 other) public {
+        n = bound(n, 2, 33);
+        at = bound(at, 0, n - 1);
+        bytes32[] memory set = _makeLeaves(n, salt);
+        TimeLockMerkleDropH23 d = _deployWithRoot(_rootOf(set));
+        bytes32[] memory proof = _proofOf(set, at);
+        for (uint256 j; j < n; ++j) {
+            assertEq(d.verifyLeaf(set[j], proof), j == at);
+        }
+        if (other != set[at]) assertFalse(d.verifyLeaf(other, proof));
+        uint256 wrong = (at + 1) % n;
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        d.claim(at, set[wrong], proof);
+        d.claim(at, set[at], proof);
+        assertTrue(d.isClaimed(at));
+    }
+
+    /// forge-config: default.fuzz.runs = 1000
+    function testFuzz_DamagedProofIsRefused(uint256 leafAt, uint256 element, uint8 bit, bytes32 extra) public {
+        leafAt = bound(leafAt, 0, leaves.length - 1);
+        bytes32[] memory good = _proofOf(leaves, leafAt);
+        element = bound(element, 0, good.length - 1);
+
+        bytes32[] memory flipped = _proofOf(leaves, leafAt);
+        flipped[element] ^= bytes32(uint256(1) << bit);
+        _expectClaimRevert(TimeLockMerkleDropBase.InvalidProof.selector, 0, leaves[leafAt], flipped);
+
+        bytes32[] memory shorter = new bytes32[](good.length - 1);
+        bytes32[] memory longer = new bytes32[](good.length + 1);
+        for (uint256 i; i < good.length; ++i) {
+            if (i < shorter.length) shorter[i] = good[i];
+            longer[i] = good[i];
+        }
+        longer[good.length] = extra;
+        _expectClaimRevert(TimeLockMerkleDropBase.InvalidProof.selector, 0, leaves[leafAt], shorter);
+        _expectClaimRevert(TimeLockMerkleDropBase.InvalidProof.selector, 0, leaves[leafAt], longer);
+        _claim(alice, 0, leafAt); // and the undamaged proof still works after all that
+    }
+
+    function test_ReorderedProofIsRefused() public {
+        bytes32[] memory proof = _proofOf(leaves, 0);
+        (proof[0], proof[1]) = (proof[1], proof[0]);
+        _expectClaimRevert(TimeLockMerkleDropBase.InvalidProof.selector, 0, leaves[0], proof);
+    }
+
+    // ------------------------------------------------------------------ bitmap
+
+    /// @dev Reads what the claims wrote rather than assuming a storage layout.
+    function test_BitmapPacks256IndicesInOneWord() public {
+        uint256[3] memory sameWord = [uint256(256), 257, 511];
+        vm.record();
+        _claim(alice, sameWord[0], 0);
+        (, bytes32[] memory first) = vm.accesses(address(drop));
+        vm.record();
+        _claim(alice, sameWord[1], 1);
+        (, bytes32[] memory second) = vm.accesses(address(drop));
+        _claim(alice, sameWord[2], 2);
+
+        bytes32 shared;
+        uint256 found;
+        for (uint256 i; i < first.length; ++i) {
+            for (uint256 j; j < second.length; ++j) {
+                if (first[i] == second[j]) {
+                    shared = first[i];
+                    ++found;
+                }
+            }
+        }
+        assertEq(found, 1, "two claims in one word share exactly the bitmap slot");
+        assertEq(uint256(vm.load(address(drop), shared)), (1 << 0) | (1 << 1) | (1 << 255));
+
+        // The neighbours on either side of the word are other words.
+        _claim(alice, 255, 3);
+        _claim(alice, 512, 4);
+        assertEq(uint256(vm.load(address(drop), shared)), (1 << 0) | (1 << 1) | (1 << 255));
+    }
+
+    function test_BitmapEdgeIndices() public {
+        uint256[5] memory edges = [uint256(0), 255, 256, type(uint256).max - 255, type(uint256).max];
+        for (uint256 i; i < edges.length; ++i) {
+            assertFalse(drop.isClaimed(edges[i]));
+            _claim(alice, edges[i], i);
+            for (uint256 j; j < edges.length; ++j) {
+                assertEq(drop.isClaimed(edges[j]), j <= i);
+            }
+        }
+        assertFalse(drop.isClaimed(1));
+        assertFalse(drop.isClaimed(254));
+        assertFalse(drop.isClaimed(257));
+        assertFalse(drop.isClaimed(type(uint256).max - 1));
+    }
+
+    // ------------------------------------------------------------------ ether and the sweep
+
+    function test_ReceiveAnnouncesEtherInEveryPhase() public {
+        vm.deal(alice, 3);
+        uint256[3] memory times = [uint256(UNLOCK_AT - 1), UNLOCK_AT, EXPIRES_AT];
+        for (uint256 i; i < 3; ++i) {
+            vm.warp(times[i]);
+            vm.expectEmit(address(drop));
+            emit Received(alice, 1);
+            vm.prank(alice);
+            (bool ok,) = address(drop).call{value: 1}("");
+            assertTrue(ok);
+        }
+        assertEq(address(drop).balance, 3);
+    }
+
+    /// forge-config: default.fuzz.runs = 1000
+    function testFuzz_SweepNeedsOwnerAndExpiry(address caller, uint256 ts, uint96 amount) public {
+        vm.assume(caller != address(vm));
+        vm.warp(ts);
+        vm.deal(address(drop), amount);
+        address payable to = payable(makeAddr("sweep recipient"));
+        // A stranger is refused at every instant, with or without anything to take.
+        if (caller != OWNER) {
+            vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, caller));
+            vm.prank(caller);
+            drop.sweepAfterExpiry(to);
+        }
+        assertEq(address(drop).balance, amount);
+        if (ts < EXPIRES_AT) vm.expectRevert(TimeLockMerkleDropBase.NotExpired.selector);
+        vm.prank(OWNER);
+        drop.sweepAfterExpiry(to);
+        assertEq(to.balance, ts < EXPIRES_AT ? 0 : amount);
+        assertEq(address(drop).balance + to.balance, amount);
+    }
+
+    function test_SweepOneSecondEitherSideOfExpiry() public {
+        vm.deal(address(drop), 1 ether);
+        vm.warp(EXPIRES_AT - 1);
+        vm.prank(OWNER);
+        vm.expectRevert(TimeLockMerkleDropBase.NotExpired.selector);
+        drop.sweepAfterExpiry(payable(bob));
+        vm.warp(EXPIRES_AT);
+        vm.expectEmit(address(drop));
+        emit Swept(bob, 1 ether);
+        vm.prank(OWNER);
+        drop.sweepAfterExpiry(payable(bob));
+        assertEq(bob.balance, 1 ether);
+    }
+
+    function test_SweepRepeatsAndTakesOnlyWhatIsThere() public {
+        vm.warp(EXPIRES_AT);
+        vm.startPrank(OWNER);
+        drop.sweepAfterExpiry(payable(bob)); // nothing yet: harmless
+        assertEq(bob.balance, 0);
+        vm.deal(address(drop), 1 wei);
+        drop.sweepAfterExpiry(payable(bob));
+        assertEq(bob.balance, 1 wei);
+        drop.sweepAfterExpiry(payable(bob));
+        assertEq(bob.balance, 1 wei);
+        vm.deal(address(drop), type(uint128).max); // late ether is not stuck
+        drop.sweepAfterExpiry(payable(alice));
+        assertEq(alice.balance, type(uint128).max);
+        vm.stopPrank();
+    }
+
+    function test_SweepLeavesClaimsAlone() public {
+        _claim(alice, 9, 2);
+        vm.deal(address(drop), 1 ether);
+        vm.warp(EXPIRES_AT);
+        vm.prank(OWNER);
+        drop.sweepAfterExpiry(payable(bob));
+        (address c, bytes32 l, uint64 at) = drop.claimRecord(9);
+        assertTrue(drop.isClaimed(9));
+        assertEq(abi.encode(c, l, at), abi.encode(alice, leaves[2], uint64(UNLOCK_AT)));
+    }
+
+    function test_ClaimantGainsNoRightToEther() public {
+        _claim(alice, 0, 0);
+        vm.deal(address(drop), 1 ether);
+        vm.warp(EXPIRES_AT);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
+        vm.prank(alice);
+        drop.sweepAfterExpiry(payable(alice));
+        assertEq(alice.balance, 0);
+    }
+
+    /// @dev The re-entering contract is the owner, so only the guard can be what stops it.
+    function test_ReentrantOwnerIsStoppedByTheGuard() public {
+        OwnerReenterer attacker = new OwnerReenterer(drop);
+        vm.prank(OWNER);
+        drop.transferOwnership(address(attacker));
+        vm.deal(address(drop), 2 ether);
+        vm.warp(EXPIRES_AT);
+        attacker.sweep();
+        assertEq(attacker.attempts(), 1);
+        assertFalse(attacker.reentered());
+        assertEq(attacker.reason(), abi.encodeWithSignature("ReentrancyGuardReentrantCall()"));
+        assertEq(address(attacker).balance, 2 ether);
+        vm.deal(address(drop), 1 ether);
+        attacker.sweep(); // the guard is released afterwards
+        assertEq(address(attacker).balance, 3 ether);
+    }
+
+    function test_EtherReturnedDuringASweepIsSweptNextTime() public {
+        BouncingRecipient bouncer = new BouncingRecipient();
+        vm.deal(address(drop), 1 ether);
+        vm.warp(EXPIRES_AT);
+        vm.startPrank(OWNER);
+        drop.sweepAfterExpiry(payable(address(bouncer)));
+        assertEq(address(bouncer).balance, 1 ether - 1);
+        assertEq(address(drop).balance, 1);
+        drop.sweepAfterExpiry(payable(bob));
+        assertEq(bob.balance, 1);
+        vm.stopPrank();
+    }
+
+    function test_SweepRightFollowsOwnership() public {
+        vm.deal(address(drop), 1 ether);
+        vm.warp(EXPIRES_AT);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, alice));
+        vm.prank(alice);
+        drop.transferOwnership(alice);
+
+        vm.prank(OWNER);
+        drop.transferOwnership(alice);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, OWNER));
+        vm.prank(OWNER);
+        drop.sweepAfterExpiry(payable(OWNER));
+        vm.prank(alice);
+        drop.sweepAfterExpiry(payable(bob));
+        assertEq(bob.balance, 1 ether);
+    }
+
+    // ------------------------------------------------------------------ a wallet's gas
+
+    function test_WalletGas_Claim() public {
+        bytes memory data = abi.encodeCall(drop.claim, (0, leaves[0], _proofOf(leaves, 0)));
+        assertSameAtWalletGas(alice, address(drop), data);
+        assertFalse(drop.isClaimed(0)); // the helper left nothing behind
+    }
+
+    function test_WalletGas_Fund() public {
+        vm.deal(alice, 1 ether);
+        assertSameAtWalletGas(alice, address(drop), 1 ether, "");
+    }
+
+    function test_WalletGas_SweepToWallet() public {
+        vm.deal(address(drop), 1 ether);
+        vm.warp(EXPIRES_AT);
+        assertSameAtWalletGas(OWNER, address(drop), abi.encodeCall(drop.sweepAfterExpiry, (payable(bob))));
+    }
+
+    /// @dev The sweep checks a failed call, so the recipient needing much gas is the case that matters.
+    function test_WalletGas_SweepToRecipientThatNeedsGas() public {
+        HungryRecipient hungry = new HungryRecipient();
+        vm.deal(address(drop), 1 ether);
+        vm.warp(EXPIRES_AT);
+        bytes memory data = abi.encodeCall(drop.sweepAfterExpiry, (payable(address(hungry))));
+        assertSameAtWalletGas(OWNER, address(drop), data);
+
+        // At every limit the sweep is all or nothing, and the limits tried cover both.
+        uint256 paid;
+        uint256 refused;
+        for (uint256 limit = 25_000; limit <= 425_000; limit += 25_000) {
+            uint256 start = vm.snapshotState();
+            vm.prank(OWNER);
+            (bool ok,) = address(drop).call{gas: limit}(data);
+            if (ok) ++paid;
+            else ++refused;
+            assertEq(hungry.received(), ok ? 1 ether : 0);
+            assertEq(address(drop).balance, ok ? 0 : 1 ether);
+            vm.revertToStateAndDelete(start);
+        }
+        assertGt(paid, 0);
+        assertGt(refused, 0);
+    }
+}
