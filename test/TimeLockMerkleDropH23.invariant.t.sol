@@ -40,6 +40,7 @@ contract DropHandler is DropFixture {
     GreedyRecipient public immutable greedy;
     RefusingRecipient public immutable refusing;
 
+    Entry[] internal entries;
     bytes32[] internal leaves;
     uint256[] public indices;
     address[] public recipients;
@@ -53,16 +54,21 @@ contract DropHandler is DropFixture {
     uint256[] public claimedIndices;
     mapping(uint256 => bool) public claimed;
     mapping(uint256 => Expected) public expected;
-    mapping(bytes32 => bool) public used;
+    /// @dev Who the tree says may claim an index; an index may be listed for more than one account.
+    mapping(uint256 => mapping(address => bool)) public entitled;
 
     uint256 public surprises;
     string public firstSurprise;
     mapping(bytes4 => uint256) public refusals;
     uint256 public sweepsDone;
 
-    constructor(TimeLockMerkleDropH23 drop_, bytes32[] memory leaves_) {
+    constructor(TimeLockMerkleDropH23 drop_, Entry[] memory entries_) {
         drop = drop_;
-        leaves = leaves_;
+        leaves = _leavesOf(entries_);
+        for (uint256 i; i < entries_.length; ++i) {
+            entries.push(entries_[i]);
+            entitled[entries_[i].index][entries_[i].account] = true;
+        }
         greedy = new GreedyRecipient(drop_);
         refusing = new RefusingRecipient();
         time = UNLOCK_AT - 2 hours;
@@ -103,44 +109,56 @@ contract DropHandler is DropFixture {
         funded += amount;
     }
 
-    function claim(uint256 who, uint256 indexAt, uint256 leafAt) external {
+    /// @dev A holder claims what the tree gives them.
+    function claimOwn(uint256 leafAt) external {
+        leafAt %= leaves.length;
+        Entry memory e = entries[leafAt];
+        _claim(e.account, e.index, leaves[leafAt], _proofOf(leaves, leafAt), true, "own claim");
+    }
+
+    /// @dev Any caller offers any published leaf, with its valid proof, under any index.
+    function claimAny(uint256 who, uint256 indexAt, uint256 leafAt) external {
         address from = actors[who % actors.length];
         uint256 index = indices[indexAt % indices.length];
         leafAt %= leaves.length;
-        bytes32 leaf = leaves[leafAt];
-        bytes4 refusal = _claimRefusal(index);
-        if (refusal == 0 && used[leaf]) refusal = TimeLockMerkleDropBase.LeafAlreadyClaimed.selector;
-        _send(from, 0, abi.encodeCall(drop.claim, (index, leaf, _proofOf(leaves, leafAt))), refusal, "claim");
-        if (refusal == 0) {
-            claimed[index] = true;
-            used[leaf] = true;
-            claimedIndices.push(index);
-            // forge-lint: disable-next-line(unsafe-typecast)
-            expected[index] = Expected(from, leaf, uint64(time));
-        }
+        bool theirs = entries[leafAt].account == from && entries[leafAt].index == index;
+        _claim(from, index, leaves[leafAt], _proofOf(leaves, leafAt), theirs, "claim of any leaf");
     }
 
-    /// @dev A real proof offered for a different leaf, or a made-up leaf.
-    function forgedClaim(uint256 who, uint256 indexAt, uint256 leafAt, bytes32 madeUp) external {
+    /// @dev Any caller offers a node of the tree, up to the root, with the path that proves it.
+    function claimNode(uint256 who, uint256 indexAt, uint256 level, uint256 at) external {
+        (bytes32 node, bytes32[] memory path) = _internalNode(leaves, level % 4, at);
+        if (!drop.verifyLeaf(node, path) && surprises++ == 0) firstSurprise = "node does not verify";
+        _claim(actors[who % actors.length], indices[indexAt % indices.length], node, path, false, "claim of a node");
+    }
+
+    /// @dev A holder, at their own index, offers their leaf with someone else's proof, or a made-up leaf
+    ///      with their proof: only the Merkle check or the binding, one at a time, can refuse it.
+    function forgedClaim(uint256 leafAt, bytes32 madeUp) external {
         leafAt %= leaves.length;
-        bytes32 leaf = uint256(madeUp) % 2 == 0 ? leaves[(leafAt + 1) % leaves.length] : keccak256(abi.encode(madeUp));
-        uint256 index = indices[indexAt % indices.length];
-        bytes4 refusal = _claimRefusal(index);
-        if (refusal == 0) refusal = TimeLockMerkleDropBase.InvalidProof.selector;
-        bytes memory data = abi.encodeCall(drop.claim, (index, leaf, _proofOf(leaves, leafAt)));
-        _send(actors[who % actors.length], 0, data, refusal, "forged claim");
+        Entry memory e = entries[leafAt];
+        if (uint256(madeUp) % 2 == 0) {
+            bytes32[] memory other = _proofOf(leaves, (leafAt + 1) % leaves.length);
+            _claim(e.account, e.index, leaves[leafAt], other, false, "claim with another proof");
+        } else {
+            bytes32 leaf = keccak256(abi.encode(madeUp));
+            _claim(e.account, e.index, leaf, _proofOf(leaves, leafAt), false, "claim of a made-up leaf");
+        }
     }
 
     function sweep(uint256 who, uint256 to) external {
         // Half of the calls come from the owner, or a run would seldom see a sweep.
         address from = who % 2 == 0 ? owner : actors[(who / 2) % actors.length];
-        uint256 pick = to % (recipients.length + 2);
-        address target =
-            pick < recipients.length ? recipients[pick] : (pick == recipients.length ? address(refusing) : address(0));
+        uint256 pick = to % (recipients.length + 3);
+        address target = address(0);
+        if (pick < recipients.length) target = recipients[pick];
+        else if (pick == recipients.length) target = address(refusing);
+        else if (pick == recipients.length + 1) target = address(drop);
         bytes4 refusal;
         if (from != owner) refusal = Ownable.OwnableUnauthorizedAccount.selector;
         else if (time < EXPIRES_AT) refusal = TimeLockMerkleDropBase.NotExpired.selector;
         else if (target == address(0)) refusal = TimeLockMerkleDropBase.ZeroRecipient.selector;
+        else if (target == address(drop)) refusal = TimeLockMerkleDropBase.SelfRecipient.selector;
         else if (target == address(refusing)) refusal = TimeLockMerkleDropBase.SweepFailed.selector;
         _send(from, 0, abi.encodeCall(drop.sweepAfterExpiry, (payable(target))), refusal, "sweep");
         if (refusal == 0) {
@@ -157,6 +175,14 @@ contract DropHandler is DropFixture {
         if (refusal == 0) owner = next;
     }
 
+    function renounce(uint256 who) external {
+        address from = actors[who % actors.length];
+        bytes4 refusal = from == owner
+            ? TimeLockMerkleDropBase.RenounceDisabled.selector
+            : Ownable.OwnableUnauthorizedAccount.selector;
+        _send(from, 0, abi.encodeCall(drop.renounceOwnership, ()), refusal, "renounce");
+    }
+
     // ------------------------------------------------------------------ for the invariants
 
     function claimedCount() external view returns (uint256) {
@@ -167,13 +193,24 @@ contract DropHandler is DropFixture {
         return indices.length;
     }
 
-    function leafCount() external view returns (uint256) {
-        return leaves.length;
-    }
-
     function received() external view returns (uint256 sum) {
         for (uint256 i; i < recipients.length; ++i) {
             sum += recipients[i].balance;
+        }
+    }
+
+    /// @param good Whether the tree gives `from` this index and `leaf` and `proof` are the ones for it.
+    function _claim(address from, uint256 index, bytes32 leaf, bytes32[] memory proof, bool good, string memory what)
+        private
+    {
+        bytes4 refusal = _claimRefusal(index);
+        if (refusal == 0 && !good) refusal = TimeLockMerkleDropBase.InvalidProof.selector;
+        _send(from, 0, abi.encodeCall(drop.claim, (index, leaf, proof)), refusal, what);
+        if (refusal == 0) {
+            claimed[index] = true;
+            claimedIndices.push(index);
+            // forge-lint: disable-next-line(unsafe-typecast)
+            expected[index] = Expected(from, leaf, uint64(time));
         }
     }
 
@@ -201,21 +238,30 @@ contract TimeLockMerkleDropH23InvariantTest is DropFixture {
     DropHandler internal handler;
 
     function setUp() public {
-        bytes32[] memory leaves = _makeLeaves(7, 23);
-        drop = _deployWithRoot(_rootOf(leaves));
-        handler = new DropHandler(drop, leaves);
+        Entry[] memory entries = new Entry[](7);
+        entries[0] = Entry(0, address(0xA11CE));
+        entries[1] = Entry(1, address(0xB0B));
+        entries[2] = Entry(2, OWNER);
+        entries[3] = Entry(255, address(0xA11CE));
+        entries[4] = Entry(256, address(0xB0B));
+        entries[5] = Entry(type(uint256).max, address(0xA11CE));
+        entries[6] = Entry(0, address(0xB0B)); // index 0 is listed twice: whoever is first has it
+        drop = _deployWithRoot(_rootOf(_leavesOf(entries)));
+        handler = new DropHandler(drop, entries);
 
-        bytes4[] memory selectors = new bytes4[](10);
+        bytes4[] memory selectors = new bytes4[](12);
         selectors[0] = handler.passTime.selector;
         selectors[1] = handler.jumpToEdge.selector;
         selectors[2] = handler.fund.selector;
         selectors[3] = handler.forceEther.selector;
-        selectors[4] = handler.claim.selector;
-        selectors[5] = handler.claim.selector;
-        selectors[6] = handler.claim.selector;
-        selectors[7] = handler.forgedClaim.selector;
-        selectors[8] = handler.sweep.selector;
-        selectors[9] = handler.handOver.selector;
+        selectors[4] = handler.claimOwn.selector;
+        selectors[5] = handler.claimOwn.selector;
+        selectors[6] = handler.claimAny.selector;
+        selectors[7] = handler.claimNode.selector;
+        selectors[8] = handler.forgedClaim.selector;
+        selectors[9] = handler.sweep.selector;
+        selectors[10] = handler.handOver.selector;
+        selectors[11] = handler.renounce.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
         targetContract(address(handler));
     }
@@ -244,15 +290,18 @@ contract TimeLockMerkleDropH23InvariantTest is DropFixture {
         }
     }
 
-    /// @notice One leaf, one index: published leaves never yield more claims than there are leaves.
+    /// @notice An index only ever goes to an account the tree lists for it, recorded with that account's
+    ///         own leaf, so there are never more claims than indices in the tree and no leaf has two.
     /// forge-config: default.invariant.runs = 256
     /// forge-config: default.invariant.depth = 100
-    function invariant_ClaimedLeavesAreDistinct() public view {
+    function invariant_EveryClaimBelongsToItsHolder() public view {
         uint256 n = handler.claimedCount();
-        assertLe(n, handler.leafCount());
+        assertLe(n, 6, "more claims than indices in the tree");
         for (uint256 i; i < n; ++i) {
-            (, bytes32 a,) = drop.claimRecord(handler.claimedIndices(i));
-            assertTrue(drop.leafUsed(a));
+            uint256 index = handler.claimedIndices(i);
+            (address c, bytes32 a,) = drop.claimRecord(index);
+            assertTrue(handler.entitled(index, c), "claimed by an account the tree does not list");
+            assertEq(a, _leaf(index, c), "recorded leaf is not the claimant's");
             for (uint256 j = i + 1; j < n; ++j) {
                 (, bytes32 b,) = drop.claimRecord(handler.claimedIndices(j));
                 assertTrue(a != b, "one leaf under two indices");
@@ -279,46 +328,60 @@ contract TimeLockMerkleDropH23InvariantTest is DropFixture {
     ///      life of the drop that takes each branch, checked by the same invariants.
     function test_HandlerReachesEveryOutcome() public {
         handler.fund(1, 5 ether);
-        handler.claim(1, 0, 0);
+        handler.claimOwn(0);
         handler.sweep(0, 0);
         handler.jumpToEdge();
-        handler.claim(1, 0, 0);
+        handler.claimOwn(0);
         assertEq(handler.refusals(TimeLockMerkleDropBase.NotYetUnlocked.selector), 2);
-        handler.jumpToEdge();
-        handler.claim(1, 0, 0);
-        handler.claim(2, 0, 1); // index taken
-        handler.claim(2, 1, 0); // leaf taken
-        handler.forgedClaim(2, 1, 2, bytes32(0));
-        handler.jumpToEdge();
-        handler.claim(2, 10, 1);
+
+        handler.jumpToEdge(); // UNLOCK_AT: everything that is not the holder's own claim goes first
+        handler.claimAny(2, 0, 0); // someone else's leaf, at its index
+        handler.claimAny(2, 7, 0); // and parked under a foreign one
+        handler.claimAny(1, 1, 0); // the holder's leaf, at another index
+        for (uint256 level; level < 4; ++level) {
+            handler.claimNode(3, 3, level, 0); // up to the root
+        }
+        handler.forgedClaim(0, bytes32(0));
+        handler.forgedClaim(0, bytes32(uint256(1)));
+        assertEq(handler.refusals(TimeLockMerkleDropBase.InvalidProof.selector), 9);
+        assertEq(handler.claimedCount(), 0);
+        handler.claimOwn(0); // none of it got in the holder's way
+        handler.claimOwn(0);
+        handler.claimOwn(6); // a leaf of their own, for an index already gone
+        assertEq(handler.refusals(TimeLockMerkleDropBase.AlreadyClaimed.selector), 2);
+
+        handler.jumpToEdge(); // EXPIRES_AT - 1
+        handler.claimAny(1, 10, 5);
         handler.sweep(0, 0);
         handler.forceEther(1 ether);
         assertEq(address(drop).balance, 6 ether);
         handler.handOver(1, 1); // not the owner
         handler.handOver(0, 3); // to the contract that re-enters
-        handler.jumpToEdge();
-        handler.claim(2, 2, 2);
+        handler.jumpToEdge(); // EXPIRES_AT
+        handler.claimOwn(1);
         handler.sweep(3, 0); // not the owner
         handler.sweep(0, 3); // recipient refuses
-        handler.sweep(0, 4); // zero recipient
+        handler.sweep(0, 4); // the drop itself
+        handler.sweep(0, 5); // zero recipient
         handler.sweep(0, 2); // re-entering owner is paid once
+        handler.renounce(3);
+        handler.renounce(1); // not the owner
         handler.fund(2, 1 ether);
         handler.sweep(0, 0);
 
         assertEq(handler.claimedCount(), 2);
         assertEq(handler.sweepsDone(), 2);
         assertEq(address(handler.greedy()).balance, 6 ether);
-        assertEq(handler.refusals(TimeLockMerkleDropBase.AlreadyClaimed.selector), 1);
-        assertEq(handler.refusals(TimeLockMerkleDropBase.LeafAlreadyClaimed.selector), 1);
-        assertEq(handler.refusals(TimeLockMerkleDropBase.InvalidProof.selector), 1);
         assertEq(handler.refusals(TimeLockMerkleDropBase.DropExpired.selector), 1);
         assertEq(handler.refusals(TimeLockMerkleDropBase.NotExpired.selector), 2);
         assertEq(handler.refusals(TimeLockMerkleDropBase.ZeroRecipient.selector), 1);
+        assertEq(handler.refusals(TimeLockMerkleDropBase.SelfRecipient.selector), 1);
         assertEq(handler.refusals(TimeLockMerkleDropBase.SweepFailed.selector), 1);
-        assertEq(handler.refusals(Ownable.OwnableUnauthorizedAccount.selector), 2);
+        assertEq(handler.refusals(TimeLockMerkleDropBase.RenounceDisabled.selector), 1);
+        assertEq(handler.refusals(Ownable.OwnableUnauthorizedAccount.selector), 3);
         invariant_EtherIsConservedAndLockedUntilExpiry();
         invariant_RecordsAreExactAndFinal();
-        invariant_ClaimedLeavesAreDistinct();
+        invariant_EveryClaimBelongsToItsHolder();
         invariant_NoSurprisesAndNothingFixedMoves();
     }
 }
